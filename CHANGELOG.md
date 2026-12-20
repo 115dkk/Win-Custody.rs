@@ -4,6 +4,17 @@ All notable changes to this crate are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `JobLimits::job_user_time` caps the user-mode CPU time all processes in a
+  job may use together, and `JobLimits::process_user_time` caps it for each
+  process. Windows terminates the processes that run out, and on the tested
+  Windows versions they exit with `STATUS_QUOTA_EXCEEDED`. Before, a caller
+  had to make its own unsafe `SetInformationJobObject` call, which replaces
+  every limit the job was created with unless the caller repeats them.
+
 ## 0.1.6 - 2026-11-21
 
 ### Added
