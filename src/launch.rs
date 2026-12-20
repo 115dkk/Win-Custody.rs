@@ -951,7 +951,9 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_QUOTA, GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Foundation::{
+        ERROR_NOT_ENOUGH_QUOTA, GENERIC_READ, GENERIC_WRITE, STATUS_QUOTA_EXCEEDED,
+    };
     use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 
@@ -1073,6 +1075,40 @@ mod tests {
             WaitOutcome::Signaled
         );
         assert_eq!(child.exit_code().unwrap(), Some(7));
+    }
+
+    /// Runs a child that spins in user mode until `limits` stop it, and
+    /// returns its exit code.
+    fn exit_code_of_a_spinning_child(limits: JobLimits) -> Option<u32> {
+        let job = Job::create(&limits.kill_on_close(true)).unwrap();
+        let child = Launch::new(cmd())
+            .args(["/d", "/c", "for /l %i in (0,0,1) do @rem"])
+            .spawn_in_job(&job)
+            .unwrap();
+        assert_eq!(
+            child.wait(Some(Duration::from_secs(60))).unwrap(),
+            WaitOutcome::Signaled,
+            "the CPU time limit did not stop the child"
+        );
+        child.exit_code().unwrap()
+    }
+
+    #[test]
+    fn a_child_that_exhausts_the_job_cpu_time_is_terminated() {
+        let limits = JobLimits::new().job_user_time(Duration::from_millis(500));
+        assert_eq!(
+            exit_code_of_a_spinning_child(limits),
+            Some(STATUS_QUOTA_EXCEEDED as u32)
+        );
+    }
+
+    #[test]
+    fn a_child_that_exhausts_its_own_cpu_time_is_terminated() {
+        let limits = JobLimits::new().process_user_time(Duration::from_millis(500));
+        assert_eq!(
+            exit_code_of_a_spinning_child(limits),
+            Some(STATUS_QUOTA_EXCEEDED as u32)
+        );
     }
 
     #[test]

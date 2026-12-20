@@ -5,13 +5,15 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle, RawHandle};
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_LIMIT_PROCESS_TIME,
 };
 
 use crate::handle::{current_process, owned_from_creation};
@@ -23,14 +25,17 @@ use crate::security::SecurityDescriptor;
 ///
 /// ```
 /// # #[cfg(windows)] {
+/// use std::time::Duration;
 /// use win_custody::JobLimits;
 ///
 /// let limits = JobLimits::new()
 ///     .kill_on_close(true)
 ///     .active_processes(1)
-///     .process_memory(256 * 1024 * 1024);
+///     .process_memory(256 * 1024 * 1024)
+///     .job_user_time(Duration::from_secs(30 * 60));
 /// assert!(limits.kills_on_close());
 /// assert_eq!(limits.active_process_limit(), Some(1));
+/// assert_eq!(limits.job_user_time_limit(), Some(Duration::from_secs(1800)));
 /// # }
 /// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -40,6 +45,8 @@ pub struct JobLimits {
     active_processes: Option<u32>,
     process_memory: Option<usize>,
     job_memory: Option<usize>,
+    process_user_time: Option<Duration>,
+    job_user_time: Option<Duration>,
 }
 
 impl JobLimits {
@@ -51,6 +58,8 @@ impl JobLimits {
             active_processes: None,
             process_memory: None,
             job_memory: None,
+            process_user_time: None,
+            job_user_time: None,
         }
     }
 
@@ -95,6 +104,36 @@ impl JobLimits {
         self
     }
 
+    /// Each process may run for at most `limit` of user-mode CPU time. Windows
+    /// then terminates that process and leaves the others in the job running.
+    ///
+    /// Only time spent running the process's own code counts: time in the
+    /// kernel and time spent waiting do not. Windows checks the limit
+    /// periodically, so a process can overrun it slightly before it ends. On
+    /// the Windows versions this crate is tested on, the process exits with
+    /// `STATUS_QUOTA_EXCEEDED` (`0xC0000044`). Windows counts CPU time in
+    /// 100-nanosecond units, and a limit that falls between two of them is
+    /// rounded up.
+    #[must_use]
+    pub const fn process_user_time(mut self, limit: Duration) -> Self {
+        self.process_user_time = Some(limit);
+        self
+    }
+
+    /// All processes in the job together may run for at most `limit` of
+    /// user-mode CPU time. Windows then terminates every process in the job.
+    ///
+    /// As with [`process_user_time`](Self::process_user_time), only user-mode
+    /// time counts, Windows checks the limit periodically, the terminated
+    /// processes exit with `STATUS_QUOTA_EXCEEDED` on the Windows versions
+    /// this crate is tested on, and a limit between two 100-nanosecond units
+    /// is rounded up.
+    #[must_use]
+    pub const fn job_user_time(mut self, limit: Duration) -> Self {
+        self.job_user_time = Some(limit);
+        self
+    }
+
     /// Whether the job kills its processes when its last handle closes.
     pub const fn kills_on_close(&self) -> bool {
         self.kill_on_close
@@ -121,14 +160,36 @@ impl JobLimits {
         self.job_memory
     }
 
+    /// The per-process user-mode CPU time limit, if one is set.
+    pub const fn process_user_time_limit(&self) -> Option<Duration> {
+        self.process_user_time
+    }
+
+    /// The whole-job user-mode CPU time limit, if one is set.
+    pub const fn job_user_time_limit(&self) -> Option<Duration> {
+        self.job_user_time
+    }
+
     fn validate(&self) -> io::Result<()> {
         if self.active_processes == Some(0)
             || self.process_memory == Some(0)
             || self.job_memory == Some(0)
+            || self.process_user_time == Some(Duration::ZERO)
+            || self.job_user_time == Some(Duration::ZERO)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a zero job limit would refuse every process",
+                "a zero job limit would refuse or end every process",
+            ));
+        }
+        if [self.process_user_time, self.job_user_time]
+            .into_iter()
+            .flatten()
+            .any(|limit| ticks(limit).is_none())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a CPU time limit is longer than Windows can count",
             ));
         }
         Ok(())
@@ -146,6 +207,15 @@ impl JobLimits {
         if let Some(limit) = self.active_processes {
             basic.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
             basic.ActiveProcessLimit = limit;
+        }
+        // `validate` has refused a limit too long for an `i64` of ticks.
+        if let Some(limit) = self.process_user_time {
+            basic.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+            basic.PerProcessUserTimeLimit = ticks(limit).unwrap_or(i64::MAX);
+        }
+        if let Some(limit) = self.job_user_time {
+            basic.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
+            basic.PerJobUserTimeLimit = ticks(limit).unwrap_or(i64::MAX);
         }
         if let Some(bytes) = self.process_memory {
             basic.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
@@ -168,8 +238,26 @@ impl JobLimits {
             process_memory: (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0)
                 .then_some(raw.ProcessMemoryLimit),
             job_memory: (flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0).then_some(raw.JobMemoryLimit),
+            process_user_time: (flags & JOB_OBJECT_LIMIT_PROCESS_TIME != 0)
+                .then(|| duration(raw.BasicLimitInformation.PerProcessUserTimeLimit)),
+            job_user_time: (flags & JOB_OBJECT_LIMIT_JOB_TIME != 0)
+                .then(|| duration(raw.BasicLimitInformation.PerJobUserTimeLimit)),
         }
     }
+}
+
+/// Windows counts CPU time in 100-nanosecond ticks held in an `i64`. A limit
+/// between two ticks is rounded up, so no nonzero limit becomes zero.
+fn ticks(limit: Duration) -> Option<i64> {
+    i64::try_from(limit.as_nanos().div_ceil(100)).ok()
+}
+
+fn duration(ticks: i64) -> Duration {
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    let ticks = u64::try_from(ticks).unwrap_or(0);
+    // The remainder is below ten million, so it and its nanoseconds fit a u32.
+    let subsecond = (ticks % TICKS_PER_SECOND) as u32;
+    Duration::new(ticks / TICKS_PER_SECOND, subsecond * 100)
 }
 
 /// An anonymous job object whose limits are in force before the first
@@ -309,7 +397,9 @@ impl From<Job> for OwnedHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, JobLimits};
+    use std::time::Duration;
+
+    use super::{duration, ticks, Job, JobLimits};
 
     #[test]
     fn limits_read_back_as_they_were_set() {
@@ -318,9 +408,34 @@ mod tests {
             .die_on_unhandled_exception(true)
             .active_processes(1)
             .process_memory(256 * 1024 * 1024)
-            .job_memory(512 * 1024 * 1024);
+            .job_memory(512 * 1024 * 1024)
+            .process_user_time(Duration::from_secs(90))
+            .job_user_time(Duration::from_millis(1500));
         let job = Job::create(&limits).unwrap();
         assert_eq!(job.limits().unwrap(), limits);
+    }
+
+    #[test]
+    fn a_cpu_time_limit_between_two_ticks_reads_back_rounded_up() {
+        let job = Job::create(&JobLimits::new().job_user_time(Duration::from_nanos(150))).unwrap();
+        assert_eq!(
+            job.limits().unwrap().job_user_time_limit(),
+            Some(Duration::from_nanos(200))
+        );
+    }
+
+    #[test]
+    fn cpu_time_converts_to_whole_ticks_and_back() {
+        assert_eq!(ticks(Duration::from_nanos(1)), Some(1));
+        assert_eq!(ticks(Duration::from_nanos(100)), Some(1));
+        assert_eq!(ticks(Duration::from_nanos(101)), Some(2));
+        assert_eq!(ticks(Duration::from_secs(30 * 60)), Some(18_000_000_000));
+        assert_eq!(ticks(Duration::MAX), None);
+        assert_eq!(duration(15_000_001), Duration::new(1, 500_000_100));
+        let longest = duration(i64::MAX);
+        assert_eq!(longest, Duration::new(922_337_203_685, 477_580_700));
+        assert_eq!(ticks(longest), Some(i64::MAX));
+        assert_eq!(ticks(longest + Duration::from_nanos(1)), None);
     }
 
     #[test]
@@ -335,6 +450,19 @@ mod tests {
             JobLimits::new().active_processes(0),
             JobLimits::new().process_memory(0),
             JobLimits::new().job_memory(0),
+            JobLimits::new().process_user_time(Duration::ZERO),
+            JobLimits::new().job_user_time(Duration::ZERO),
+        ] {
+            let error = Job::create(&limits).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn cpu_time_limits_windows_cannot_count_are_refused() {
+        for limits in [
+            JobLimits::new().process_user_time(Duration::MAX),
+            JobLimits::new().job_user_time(Duration::MAX),
         ] {
             let error = Job::create(&limits).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);

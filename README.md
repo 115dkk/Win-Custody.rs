@@ -12,6 +12,7 @@ owned types.
 |---|---|
 | inherit exactly the handles you name, nothing else that is inheritable in your process | `Launch` (explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) |
 | die with you, even when your process is killed | `Job` with `JobLimits::kill_on_close`; `Launch::spawn_in_job` creates the child inside the job (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) |
+| use no more memory or CPU time than you allow | `JobLimits::job_memory`, `process_memory`, `job_user_time` and `process_user_time` |
 | run as the logged-on user, or as your service on that user's desktop | `PrimaryToken::for_session_user`, `PrimaryToken::duplicate_current_process` + `set_session_id`, then `Launch::as_user` |
 | run in an AppContainer, with only the capabilities and paths you grant (opt-in) | `AppContainerProfile::create_or_open`, `grant_path` or `ensure_path_access`, then `Launch::app_container` |
 | be reachable only by the principals you choose | `SecurityDescriptor::from_sddl` for `PipeServer`, `NamedMutex`, `Job` and directory trees |
